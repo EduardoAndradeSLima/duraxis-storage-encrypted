@@ -23,7 +23,6 @@ describe("EncryptedStorageDriver", () => {
     });
     expect(put.success).toBe(true);
 
-    // Bytes gravados no driver interno nao podem conter o texto em claro.
     const raw = await inner.get("users/1");
     expect(raw).not.toBeNull();
     expect(decode(raw!.data)).not.toContain("segredo-do-usuario");
@@ -32,7 +31,6 @@ describe("EncryptedStorageDriver", () => {
     expect(loaded).not.toBeNull();
     expect(decode(loaded!.data)).toBe("segredo-do-usuario");
 
-    // Mutar o buffer retornado nao pode afetar leituras futuras.
     loaded!.data[0] = 0;
     const second = await driver.get("users/1");
     expect(decode(second!.data)).toBe("segredo-do-usuario");
@@ -70,14 +68,12 @@ describe("EncryptedStorageDriver", () => {
     const raw = await inner.get("users/1");
     expect(raw).not.toBeNull();
 
-    // Key-swapping: copiar o envelope de users/1 para users/2 deve falhar na autenticacao AAD.
     await inner.put("users/2", raw!.data, { condition: { type: "if-absent" } });
     await expect(driver.get("users/2")).rejects.toMatchObject({
       name: "StorageError",
       code: "CORRUPTION",
     });
 
-    // Adulteracao de 1 bit no ciphertext deve falhar com CORRUPTION.
     const tampered = new Uint8Array(raw!.data);
     tampered[tampered.byteLength - 1]! ^= 0x01;
     await inner.put("users/1", tampered, {
@@ -111,7 +107,6 @@ describe("EncryptedStorageDriver", () => {
     await writer.put("doc", encode("1234567890"), { condition: { type: "if-absent" } });
     await expect(readerWrongKey.get("doc")).rejects.toBeInstanceOf(StorageError);
 
-    // maxBytes exato do plaintext passa; 1 byte abaixo falha com RESOURCE_LIMIT.
     expect(decode((await writer.get("doc", { maxBytes: 10 }))!.data)).toBe("1234567890");
     await expect(writer.get("doc", { maxBytes: 9 })).rejects.toMatchObject({
       code: "RESOURCE_LIMIT",

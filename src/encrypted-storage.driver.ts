@@ -17,7 +17,7 @@ import {
   type WriteResult,
 } from "@duraxis/storage";
 
-const MAGIC = new Uint8Array([0x44, 0x58, 0x45, 0x43]); // "DXEC"
+const MAGIC = new Uint8Array([0x44, 0x58, 0x45, 0x43]);
 const FORMAT_VERSION = 1;
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
@@ -26,9 +26,7 @@ const ENVELOPE_OVERHEAD = HEADER_BYTES + IV_BYTES + TAG_BYTES;
 
 export interface EncryptedStorageOptions {
   readonly driver: StorageDriver;
-  /** 32-byte (256-bit) AES-GCM encryption key. */
   readonly key: Uint8Array;
-  /** Whether closing this wrapper also closes the underlying driver (default: true). */
   readonly closeInner?: boolean;
 }
 
