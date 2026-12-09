@@ -159,4 +159,302 @@ describe("EncryptedStorageDriver", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("rotates keys with a keyring, supports v1 migration and reencrypts via CAS", async () => {
+    const inner = new MemoryStorageDriver();
+    const key1 = randomBytes(32);
+    const key2 = randomBytes(32);
+
+    const legacy = new EncryptedStorageDriver({ driver: inner, key: key1, closeInner: false });
+    await legacy.put("legacy", encode("from-v1"), { condition: { type: "if-absent" } });
+    expect(legacy.activeKeyId).toBeNull();
+
+    const v1Writer = new EncryptedStorageDriver({
+      driver: inner,
+      keys: { k1: key1 },
+      activeKeyId: "k1",
+      closeInner: false,
+    });
+    expect(v1Writer.activeKeyId).toBe("k1");
+    await v1Writer.put("doc-1", encode("alpha"), { condition: { type: "if-absent" } });
+    await v1Writer.put("doc-2", encode("beta"), { condition: { type: "if-absent" } });
+
+    const rotating = new EncryptedStorageDriver({
+      driver: inner,
+      keys: { k1: key1, k2: key2 },
+      activeKeyId: "k2",
+      closeInner: false,
+    });
+
+    expect(decode((await rotating.get("legacy"))!.data)).toBe("from-v1");
+    expect(decode((await rotating.get("doc-1"))!.data)).toBe("alpha");
+
+    expect(await rotating.reencrypt("missing")).toEqual({ status: "missing" });
+    const rotatedLegacy = await rotating.reencrypt("legacy");
+    expect(rotatedLegacy.status).toBe("rotated");
+    const rotatedDoc1 = await rotating.reencrypt("doc-1");
+    expect(rotatedDoc1.status).toBe("rotated");
+
+    const writesBefore = inner.getMetrics().writes;
+    const alreadyCurrent = await rotating.reencrypt("doc-1");
+    expect(alreadyCurrent.status).toBe("current");
+    expect(inner.getMetrics().writes).toBe(writesBefore);
+
+    const k2Only = new EncryptedStorageDriver({
+      driver: inner,
+      keys: { k2: key2 },
+      activeKeyId: "k2",
+      closeInner: false,
+    });
+    expect(decode((await k2Only.get("legacy"))!.data)).toBe("from-v1");
+    expect(decode((await k2Only.get("doc-1"))!.data)).toBe("alpha");
+    await expect(k2Only.get("doc-2")).rejects.toMatchObject({
+      name: "StorageError",
+      code: "CORRUPTION",
+    });
+
+    await expect(legacy.get("doc-1")).rejects.toMatchObject({
+      name: "StorageError",
+      code: "CORRUPTION",
+    });
+
+    await legacy.close();
+    await v1Writer.close();
+    await rotating.close();
+    await k2Only.close();
+  });
+
+  it("authenticates keyId in v2 AAD and rejects malformed v2 envelopes", async () => {
+    const inner = new MemoryStorageDriver();
+    const sharedMaterial = randomBytes(32);
+    const driver = new EncryptedStorageDriver({
+      driver: inner,
+      keys: { k1: sharedMaterial, k2: sharedMaterial },
+      activeKeyId: "k1",
+      closeInner: false,
+    });
+
+    await driver.put("item", encode("secret"), { condition: { type: "if-absent" } });
+    const raw = (await inner.get("item"))!;
+
+    await inner.put("item-other-key", raw.data, { condition: { type: "if-absent" } });
+    await expect(driver.get("item-other-key")).rejects.toMatchObject({ code: "CORRUPTION" });
+
+    const swappedKeyId = new Uint8Array(raw.data);
+    swappedKeyId[7] = "2".charCodeAt(0);
+    await inner.put("item", swappedKeyId, {
+      condition: { type: "if-version", version: raw.version },
+    });
+    await expect(driver.get("item")).rejects.toMatchObject({ code: "CORRUPTION" });
+
+    const zeroKeyIdLen = new Uint8Array(raw.data);
+    zeroKeyIdLen[5] = 0;
+    await inner.put("zero-len", zeroKeyIdLen, { condition: { type: "if-absent" } });
+    await expect(driver.get("zero-len")).rejects.toMatchObject({ code: "CORRUPTION" });
+
+    const invalidUtf8 = new Uint8Array(raw.data);
+    invalidUtf8[6] = 0xff;
+    invalidUtf8[7] = 0xfe;
+    await inner.put("bad-utf8", invalidUtf8, { condition: { type: "if-absent" } });
+    await expect(driver.get("bad-utf8")).rejects.toMatchObject({ code: "CORRUPTION" });
+
+    const unsupportedVersion = new Uint8Array(raw.data);
+    unsupportedVersion[4] = 99;
+    await inner.put("bad-ver", unsupportedVersion, { condition: { type: "if-absent" } });
+    await expect(driver.get("bad-ver")).rejects.toMatchObject({ code: "CORRUPTION" });
+
+    await inner.put("truncated", raw.data.subarray(0, 34), { condition: { type: "if-absent" } });
+    await expect(driver.get("truncated")).rejects.toMatchObject({ code: "CORRUPTION" });
+  });
+
+  it("enforces exact plaintext maxBytes across keys with different keyId lengths", async () => {
+    const inner = new MemoryStorageDriver();
+    const keyShort = randomBytes(32);
+    const keyLong = randomBytes(32);
+    const shortId = "k1";
+    const longId = "prod-2026-rotation-key-01";
+
+    const w1 = new EncryptedStorageDriver({
+      driver: inner,
+      keys: { [shortId]: keyShort, [longId]: keyLong },
+      activeKeyId: shortId,
+      closeInner: false,
+    });
+    const w2 = new EncryptedStorageDriver({
+      driver: inner,
+      keys: { [shortId]: keyShort, [longId]: keyLong },
+      activeKeyId: longId,
+      closeInner: false,
+    });
+
+    await w1.put("short", encode("0123456789"), { condition: { type: "if-absent" } });
+    await w2.put("long", encode("0123456789"), { condition: { type: "if-absent" } });
+
+    expect(decode((await w1.get("short", { maxBytes: 10 }))!.data)).toBe("0123456789");
+    expect(decode((await w1.get("long", { maxBytes: 10 }))!.data)).toBe("0123456789");
+    await expect(w1.get("short", { maxBytes: 9 })).rejects.toMatchObject({
+      code: "RESOURCE_LIMIT",
+    });
+    await expect(w1.get("long", { maxBytes: 9 })).rejects.toMatchObject({
+      code: "RESOURCE_LIMIT",
+    });
+  });
+
+  it("reports conflict on concurrent writes during reencrypt and validates keyring options", async () => {
+    const inner = new MemoryStorageDriver();
+    const key1 = randomBytes(32);
+    const key2 = randomBytes(32);
+
+    const k1Driver = new EncryptedStorageDriver({
+      driver: inner,
+      keys: { k1: key1 },
+      activeKeyId: "k1",
+      closeInner: false,
+    });
+    await k1Driver.put("race", encode("v1"), { condition: { type: "if-absent" } });
+
+    const originalGet = inner.get.bind(inner);
+    let intercepted = false;
+    inner.get = async (key, options) => {
+      const obj = await originalGet(key, options);
+      if (!intercepted && key === "race" && obj) {
+        intercepted = true;
+        await k1Driver.put("race", encode("concurrent-v2"), {
+          condition: { type: "if-version", version: obj.version },
+        });
+      }
+      return obj;
+    };
+
+    const rotating = new EncryptedStorageDriver({
+      driver: inner,
+      keys: { k1: key1, k2: key2 },
+      activeKeyId: "k2",
+      closeInner: false,
+    });
+    const result = await rotating.reencrypt("race");
+    expect(result.status).toBe("conflict");
+    expect(decode((await rotating.get("race"))!.data)).toBe("concurrent-v2");
+
+    const sourceKey = new Uint8Array(key1);
+    const isolated = new EncryptedStorageDriver({
+      driver: new MemoryStorageDriver(),
+      keys: { k1: sourceKey },
+      activeKeyId: "k1",
+    });
+    sourceKey.fill(0);
+    await isolated.put("ok", encode("safe"), { condition: { type: "if-absent" } });
+    expect(decode((await isolated.get("ok"))!.data)).toBe("safe");
+    await isolated.close();
+    await expect(isolated.reencrypt("ok")).rejects.toMatchObject({ code: "CLOSED" });
+
+    expect(
+      () =>
+        new EncryptedStorageDriver({
+          driver: new MemoryStorageDriver(),
+          keys: {},
+          activeKeyId: "k1",
+        }),
+    ).toThrow(RangeError);
+    expect(
+      () =>
+        new EncryptedStorageDriver({
+          driver: new MemoryStorageDriver(),
+          keys: { k1: key1 },
+          activeKeyId: "missing",
+        }),
+    ).toThrow(RangeError);
+    expect(
+      () =>
+        new EncryptedStorageDriver({
+          driver: new MemoryStorageDriver(),
+          keys: { "": key1 },
+          activeKeyId: "",
+        }),
+    ).toThrow(RangeError);
+    expect(
+      () =>
+        new EncryptedStorageDriver({
+          driver: new MemoryStorageDriver(),
+          keys: { ["a".repeat(256)]: key1 },
+          activeKeyId: "a".repeat(256),
+        }),
+    ).toThrow(RangeError);
+    expect(
+      () =>
+        new EncryptedStorageDriver({
+          driver: new MemoryStorageDriver(),
+          key: key1,
+          keys: { k1: key1 },
+          activeKeyId: "k1",
+        } as never),
+    ).toThrow(TypeError);
+  });
+
+  it("rotates keys end-to-end for a full DuraxisDatabase on Disk", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "duraxis-encrypted-rotate-"));
+    const key1 = randomBytes(32);
+    const key2 = randomBytes(32);
+    try {
+      const db1 = await createDatabase(
+        defineDuraxisConfig({
+          driver: async () =>
+            new EncryptedStorageDriver({
+              driver: await AsyncDiskStorageDriver.open({ directory: dir }),
+              keys: { k1: key1 },
+              activeKeyId: "k1",
+            }),
+        }),
+      );
+      try {
+        await db1.defineCollection({
+          name: "tokens",
+          fields: {
+            id: { type: "string", primary: true },
+            secret: { type: "string", required: true },
+          },
+          indexes: [],
+        });
+        await db1.transaction(async (tx) => {
+          await tx.insertDocument("tokens", { id: "t1", secret: "oauth-token-1" });
+        });
+      } finally {
+        await db1.close();
+      }
+
+      const rotator = new EncryptedStorageDriver({
+        driver: await AsyncDiskStorageDriver.open({ directory: dir }),
+        keys: { k1: key1, k2: key2 },
+        activeKeyId: "k2",
+      });
+      try {
+        const objects = await rotator.list("");
+        expect(objects.length).toBeGreaterThan(0);
+        for (const info of objects) {
+          const res = await rotator.reencrypt(info.key);
+          expect(res.status).toBe("rotated");
+        }
+      } finally {
+        await rotator.close();
+      }
+
+      const db2 = await createDatabase(
+        defineDuraxisConfig({
+          driver: async () =>
+            new EncryptedStorageDriver({
+              driver: await AsyncDiskStorageDriver.open({ directory: dir }),
+              keys: { k2: key2 },
+              activeKeyId: "k2",
+            }),
+        }),
+      );
+      try {
+        expect(await db2.getDocument("tokens", "t1")).toEqual({ secret: "oauth-token-1" });
+      } finally {
+        await db2.close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
