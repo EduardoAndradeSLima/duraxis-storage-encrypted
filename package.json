@@ -1,0 +1,35 @@
+{
+  "name": "duraxis-storage-encrypted",
+  "version": "0.1.0",
+  "description": "AES-256-GCM envelope encryption StorageDriver wrapper for Duraxis.",
+  "type": "module",
+  "license": "ISC",
+  "engines": {
+    "node": ">=24.15.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@duraxis/storage": "^1.0.0"
+  },
+  "devDependencies": {
+    "@duraxis/core": "^1.0.0",
+    "@duraxis/storage-disk": "^1.0.0",
+    "@duraxis/storage-memory": "^1.0.0",
+    "@types/node": "^24.10.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.0"
+  }
+}
