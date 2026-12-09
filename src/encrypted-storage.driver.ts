@@ -76,9 +76,7 @@ export class EncryptedStorageDriver implements StorageDriver {
 
     const innerOptions: StorageReadOptions = {
       ...(options.signal ? { signal: options.signal } : {}),
-      ...(options.maxBytes !== undefined
-        ? { maxBytes: options.maxBytes + ENVELOPE_OVERHEAD }
-        : {}),
+      ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes + ENVELOPE_OVERHEAD } : {}),
     };
 
     const stored = await this.#inner.get(key, innerOptions);
