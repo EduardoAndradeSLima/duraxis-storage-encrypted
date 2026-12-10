@@ -56,6 +56,14 @@ export type ReencryptResult =
   | { readonly status: "rotated"; readonly version: string }
   | { readonly status: "conflict" };
 
+type EncryptedStorageCapabilities = Pick<
+  NonNullable<StorageDriver["capabilities"]>,
+  "boundedReads" | "singleRuntime"
+> & {
+  readonly costProfile?: "memory" | "disk" | "s3";
+  readonly maxReadAttempts?: number;
+};
+
 interface ParsedEnvelope {
   readonly version: typeof VERSION_V1 | typeof VERSION_V2;
   readonly keyId: string | null;
@@ -173,10 +181,7 @@ function decryptWithKey(
 }
 
 export class EncryptedStorageDriver implements StorageDriver {
-  public readonly capabilities: {
-    readonly boundedReads: boolean;
-    readonly singleRuntime?: boolean;
-  };
+  public readonly capabilities: EncryptedStorageCapabilities;
 
   readonly #inner: StorageDriver;
   readonly #closeInner: boolean;
@@ -240,10 +245,15 @@ export class EncryptedStorageDriver implements StorageDriver {
       }
     }
 
+    const capabilities: EncryptedStorageCapabilities | undefined = options.driver.capabilities;
     this.capabilities = Object.freeze({
-      boundedReads: options.driver.capabilities?.boundedReads === true,
-      ...(options.driver.capabilities?.singleRuntime !== undefined
-        ? { singleRuntime: options.driver.capabilities.singleRuntime }
+      boundedReads: capabilities?.boundedReads === true,
+      ...(capabilities?.singleRuntime !== undefined
+        ? { singleRuntime: capabilities.singleRuntime }
+        : {}),
+      ...(capabilities?.costProfile !== undefined ? { costProfile: capabilities.costProfile } : {}),
+      ...(capabilities?.maxReadAttempts !== undefined
+        ? { maxReadAttempts: capabilities.maxReadAttempts }
         : {}),
     });
   }

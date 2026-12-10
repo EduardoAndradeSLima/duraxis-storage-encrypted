@@ -13,6 +13,26 @@ const encode = (text: string) => new TextEncoder().encode(text);
 const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 
 describe("EncryptedStorageDriver", () => {
+  it("preserves the inner driver's cost profile and read attempts", () => {
+    const inner = Object.assign(new MemoryStorageDriver(), {
+      capabilities: {
+        boundedReads: true,
+        singleRuntime: false,
+        costProfile: "s3" as const,
+        maxReadAttempts: 3,
+        authenticatedRanges: true,
+      },
+    });
+    const driver = new EncryptedStorageDriver({ driver: inner, key: randomBytes(32) });
+
+    expect(driver.capabilities).toEqual({
+      boundedReads: true,
+      singleRuntime: false,
+      costProfile: "s3",
+      maxReadAttempts: 3,
+    });
+  });
+
   it("encrypts payloads at rest and returns identical isolated plaintext", async () => {
     const inner = new MemoryStorageDriver();
     const key = randomBytes(32);
